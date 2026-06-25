@@ -1,0 +1,898 @@
+===== main.c =====
+#include <stdio.h>
+#include <stdlib.h>
+#include "bus.h"
+#include "booking.h"
+#include "admin.h"
+#include "config.h"
+#include "menu.h"
+#include "utility.h"
+#include "logger.h"
+
+int main(void) {
+    /* Startup: load config, buses, bookings */
+    loadConfig();
+    initializeBusModule();
+    loadBuses();
+    initializeBookingModule();
+    loadBookings();
+
+    /* Main loop */
+    while (1) {
+        printf("\nMain Menu:\n");
+        printf("1. Customer\n");
+        printf("2. Admin\n");
+        printf("3. Exit\n");
+        printf("Enter choice: ");
+        int choice = getIntegerInput();
+        if (choice == 1) {
+            customerMenu();
+        } else if (choice == 2) {
+            printf("Enter admin password: ");
+            int pw = getIntegerInput();
+            if (pw == getConfig()->adminPassword) {
+                adminMenu();
+            } else {
+                printf("Incorrect password.\n");
+            }
+        } else if (choice == 3) {
+            break;
+        } else {
+            printf("Invalid selection.\n");
+        }
+    }
+
+    /* Shutdown: save data and free memory */
+    saveBookings();
+    saveBuses();
+    saveConfig();
+    destroyBookingModule();
+    destroyBusModule();
+    return 0;
+}
+
+===== src/admin.c =====
+#include "admin.h"
+#include "config.h"
+#include "logger.h"
+#include <stdio.h>
+#include <time.h>
+#include "../include/utility.h"
+
+/* Show aggregate statistics */
+void displayStatistics(void) {
+    printf("Statistics:\n");
+    printf("  Total Buses       : %d\n", getBusCount());
+    printf("  Total Bookings    : %d\n", getBookingCount());
+    printf("  Total Booked Seats: %d\n", getTotalBookedSeats());
+    printf("  Total Available Seats: %d\n", getTotalAvailableSeats());
+    printf("  Total Revenue     : ₹%.2f\n", getTotalRevenue());
+}
+
+/* Same as displayBookings (all passengers) */
+void passengerReport(void) {
+    printf("Passenger Report:\n");
+    displayBookings();
+}
+
+/* Generate a daily report file */
+void generateDailyReport(void) {
+    FILE *fp = fopen("reports/daily_report.txt", "w");
+    if (!fp) {
+        printf("Error: could not write daily report\n");
+        return;
+    }
+    time_t t = time(NULL);
+    fprintf(fp, "Date: %s", ctime(&t));  /* ctime adds newline */
+    fprintf(fp, "Total Bookings   : %d\n", getBookingCount());
+    fprintf(fp, "Total Revenue    : ₹%.2f\n", getTotalRevenue());
+    fclose(fp);
+    printf("Daily report generated.\n");
+}
+
+/* Generate a monthly report file */
+void generateMonthlyReport(void) {
+    FILE *fp = fopen("reports/monthly_report.txt", "w");
+    if (!fp) {
+        printf("Error: could not write monthly report\n");
+        return;
+    }
+    time_t t = time(NULL);
+    struct tm *tm_info = localtime(&t);
+    char month[32];
+    strftime(month, sizeof(month), "%B %Y", tm_info);
+    fprintf(fp, "Month: %s\n", month);
+    fprintf(fp, "Total Bookings   : %d\n", getBookingCount());
+    fprintf(fp, "Total Revenue    : ₹%.2f\n", getTotalRevenue());
+    fclose(fp);
+    printf("Monthly report generated.\n");
+}
+
+/* Admin menu loop (can be put in menu or main, but here for completeness) */
+void adminMenu(void) {
+    int choice;
+    while (1) {
+        printf("\nAdmin Menu:\n");
+        printf("1. Add Bus\n");
+        printf("2. Remove Bus\n");
+        printf("3. Show Statistics\n");
+        printf("4. Passenger Report\n");
+        printf("5. Generate Daily Report\n");
+        printf("6. Generate Monthly Report\n");
+        printf("7. Back\n");
+        printf("Enter choice: ");
+        scanf("%d", &choice);
+        clearInputBuffer();
+        if (choice == 7) break;
+        switch (choice) {
+            case 1: {
+                int id, seats;
+                char route[100];
+                printf("Enter Bus ID: "); id = getIntegerInput();
+                printf("Enter Route: "); scanf("%99s", route);
+                printf("Enter Total Seats: "); seats = getIntegerInput();
+                if (addBus(id, route, seats))
+                    printf("Bus added.\n");
+                else
+                    printf("Failed to add bus (duplicate ID?).\n");
+                break;
+            }
+            case 2: {
+                int id;
+                printf("Enter Bus ID to remove: "); id = getIntegerInput();
+                if (removeBus(id))
+                    printf("Bus removed.\n");
+                else
+                    printf("Bus not found.\n");
+                break;
+            }
+            case 3: displayStatistics(); break;
+            case 4: passengerReport(); break;
+            case 5: generateDailyReport(); break;
+            case 6: generateMonthlyReport(); break;
+            default: printf("Invalid choice.\n"); break;
+        }
+    }
+}
+
+===== src/booking.c =====
+#include "booking.h"
+#include "bus.h"
+#include "config.h"
+#include "utility.h"
+#include "logger.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Internal node for bookings list */
+typedef struct BookingNode {
+    Booking booking;
+    struct BookingNode *next;
+} BookingNode;
+
+static BookingNode *bookingList = NULL;
+static int bookingCount = 0;
+static int nextBookingId = 1001;
+static int totalCancelled = 0;
+
+void initializeBookingModule(void) {
+    bookingList = NULL;
+    bookingCount = 0;
+    nextBookingId = 1001;
+    totalCancelled = 0;
+}
+
+int createBooking(int busId, const char *name, int seats) {
+    Bus *bus = findBusById(busId);
+    if (!bus) {
+        printf("Error: Bus %d not found\n", busId);
+        return -1;
+    }
+    if (seats > bus->availableSeats) {
+        printf("Error: Not enough seats\n");
+        return -1;
+    }
+    BookingNode *node = malloc(sizeof(BookingNode));
+    if (!node) return -1;  /* malloc failed */
+    node->booking.bookingId = nextBookingId++;
+    /* Duplicate passenger name */
+    node->booking.passengerName = malloc(strlen(name) + 1);
+    if (!node->booking.passengerName) {
+        free(node);
+        return -1;
+    }
+    strcpy(node->booking.passengerName, name);
+    node->booking.busId = busId;
+    node->booking.seatCount = seats;
+    /* Calculate payment using config's seatPrice */
+    node->booking.amountPaid = seats * getConfig()->seatPrice;
+    /* Deduct seats from bus */
+    bus->availableSeats -= seats;
+    if (bus->availableSeats <= 0) bus->status = BUS_FULL;
+    node->next = NULL;
+
+    /* Append to linked list */
+    if (!bookingList) {
+        bookingList = node;
+    } else {
+        BookingNode *p = bookingList;
+        while (p->next) p = p->next;
+        p->next = node;
+    }
+    bookingCount++;
+    /* Log booking creation */
+    char msg[100];
+    snprintf(msg, sizeof(msg), "Booking Created: %d", node->booking.bookingId);
+    writeLog(msg);
+    return node->booking.bookingId;
+}
+
+Booking *findBookingById(int bookingId) {
+    BookingNode *p = bookingList;
+    while (p) {
+        if (p->booking.bookingId == bookingId) {
+            return &p->booking;
+        }
+        p = p->next;
+    }
+    return NULL;
+}
+
+int cancelBooking(int bookingId) {
+    BookingNode *cur = bookingList, *prev = NULL;
+    while (cur && cur->booking.bookingId != bookingId) {
+        prev = cur;
+        cur = cur->next;
+    }
+    if (!cur) return 0;  /* Not found */
+    /* Restore seats to bus */
+    Bus *bus = findBusById(cur->booking.busId);
+    if (bus) {
+        bus->availableSeats += cur->booking.seatCount;
+        if (bus->availableSeats > 0) bus->status = BUS_AVAILABLE;
+    }
+    free(cur->booking.passengerName);
+    if (prev) prev->next = cur->next;
+    else bookingList = cur->next;
+    free(cur);
+    bookingCount--;
+    totalCancelled++;
+    /* Log cancellation */
+    char msg[100];
+    snprintf(msg, sizeof(msg), "Booking Cancelled: %d", bookingId);
+    writeLog(msg);
+    return 1;
+}
+
+void displayBookings(void) {
+    if (bookingCount == 0) {
+        printf("No bookings found.\n");
+        return;
+    }
+    printf("Bookings:\n");
+    BookingNode *p = bookingList;
+    while (p) {
+        printf("  ID: %d, Name: %s, Bus: %d, Seats: %d, Paid: ₹%.2f\n",
+               p->booking.bookingId,
+               p->booking.passengerName,
+               p->booking.busId,
+               p->booking.seatCount,
+               p->booking.amountPaid);
+        p = p->next;
+    }
+}
+
+int getBookingCount(void) {
+    return bookingCount;
+}
+
+int getTotalBookedSeats(void) {
+    int sum = 0;
+    BookingNode *p = bookingList;
+    while (p) {
+        sum += p->booking.seatCount;
+        p = p->next;
+    }
+    return sum;
+}
+
+double getTotalRevenue(void) {
+    double sum = 0.0;
+    BookingNode *p = bookingList;
+    while (p) {
+        sum += p->booking.amountPaid;
+        p = p->next;
+    }
+    return sum;
+}
+
+/* Save bookings (and nextBookingId) to data/bookings.dat */
+void saveBookings(void) {
+    FILE *fp = fopen("data/bookings.dat", "wb");
+    if (!fp) {
+        printf("Error: could not save bookings\n");
+        return;
+    }
+    fwrite(&bookingCount, sizeof(int), 1, fp);
+    fwrite(&nextBookingId, sizeof(int), 1, fp);
+    BookingNode *p = bookingList;
+    while (p) {
+        int id = p->booking.bookingId;
+        char nameBuf[100];
+        strncpy(nameBuf, p->booking.passengerName, 99);
+        nameBuf[99] = '\0';
+        int len = strlen(nameBuf) + 1;
+        fwrite(&id, sizeof(int), 1, fp);
+        fwrite(&len, sizeof(int), 1, fp);
+        fwrite(nameBuf, sizeof(char), len, fp);
+        fwrite(&p->booking.busId, sizeof(int), 1, fp);
+        fwrite(&p->booking.seatCount, sizeof(int), 1, fp);
+        fwrite(&p->booking.amountPaid, sizeof(double), 1, fp);
+        p = p->next;
+    }
+    fclose(fp);
+}
+
+/* Load bookings and rebuild seat counts */
+void loadBookings(void) {
+    FILE *fp = fopen("data/bookings.dat", "rb");
+    if (!fp) return;
+    int count;
+    fread(&count, sizeof(int), 1, fp);
+    fread(&nextBookingId, sizeof(int), 1, fp);
+    for (int i = 0; i < count; i++) {
+        int id, len, busId, seats;
+        double paid;
+        fread(&id, sizeof(int), 1, fp);
+        fread(&len, sizeof(int), 1, fp);
+        char nameBuf[100];
+        fread(nameBuf, sizeof(char), len, fp);
+        fread(&busId, sizeof(int), 1, fp);
+        fread(&seats, sizeof(int), 1, fp);
+        fread(&paid, sizeof(double), 1, fp);
+        BookingNode *node = malloc(sizeof(BookingNode));
+        if (!node) continue;
+        node->booking.bookingId = id;
+        node->booking.passengerName = malloc(len);
+        strcpy(node->booking.passengerName, nameBuf);
+        node->booking.busId = busId;
+        node->booking.seatCount = seats;
+        node->booking.amountPaid = paid;
+        node->next = NULL;
+        if (!bookingList) bookingList = node;
+        else {
+            BookingNode *p2 = bookingList;
+            while (p2->next) p2 = p2->next;
+            p2->next = node;
+        }
+        bookingCount++;
+    }
+    fclose(fp);
+    /* Recompute available seats */
+    BookingNode *p3 = bookingList;
+    while (p3) {
+        Bus *bus = findBusById(p3->booking.busId);
+        if (bus) bus->availableSeats -= p3->booking.seatCount;
+        p3 = p3->next;
+    }
+}
+
+/* Free all booking memory */
+void destroyBookingModule(void) {
+    BookingNode *p = bookingList;
+    while (p) {
+        BookingNode *n = p->next;
+        free(p->booking.passengerName);
+        free(p);
+        p = n;
+    }
+    bookingList = NULL;
+    bookingCount = 0;
+}
+
+===== src/bus.c =====
+#include "bus.h"
+#include "utility.h"
+#include "logger.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Internal node for linked list */
+typedef struct BusNode {
+    Bus bus;
+    struct BusNode *next;
+} BusNode;
+
+static BusNode *busList = NULL;
+static int busCount = 0;
+
+/* Initialize empty bus list */
+void initializeBusModule(void) {
+    busList = NULL;
+    busCount = 0;
+}
+
+/* Add a bus; returns 1 on success or 0 on failure (duplicate or OOM) */
+int addBus(int busId, const char *route, int totalSeats) {
+    if (findBusById(busId) != NULL) {
+        /* Duplicate ID */
+        return 0;
+    }
+    BusNode *node = malloc(sizeof(BusNode));
+    if (!node) return 0;  /* malloc failed */
+    node->bus.busId = busId;
+    /* Allocate and copy route string */
+    node->bus.route = malloc(strlen(route) + 1);
+    if (!node->bus.route) {
+        free(node);
+        return 0;
+    }
+    strcpy(node->bus.route, route);
+    node->bus.totalSeats = totalSeats;
+    node->bus.availableSeats = totalSeats;
+    node->bus.status = (totalSeats > 0 ? BUS_AVAILABLE : BUS_FULL);
+    node->next = NULL;
+
+    /* Append to linked list */
+    if (!busList) {
+        busList = node;
+    } else {
+        BusNode *p = busList;
+        while (p->next) p = p->next;
+        p->next = node;
+    }
+    busCount++;
+    /* Log the event */
+    char msg[100];
+    snprintf(msg, sizeof(msg), "Bus added: %d", busId);
+    writeLog(msg);
+    return 1;
+}
+
+/* Remove bus by ID; returns 1 if removed, 0 if not found */
+int removeBus(int busId) {
+    BusNode *cur = busList, *prev = NULL;
+    while (cur && cur->bus.busId != busId) {
+        prev = cur;
+        cur = cur->next;
+    }
+    if (!cur) return 0;  /* Not found */
+    if (prev) prev->next = cur->next;
+    else busList = cur->next;
+    /* Free resources */
+    free(cur->bus.route);
+    free(cur);
+    busCount--;
+    char msg[100];
+    snprintf(msg, sizeof(msg), "Bus removed: %d", busId);
+    writeLog(msg);
+    return 1;
+}
+
+/* Find a bus by ID (returns pointer to Bus or NULL if not found) */
+Bus *findBusById(int busId) {
+    BusNode *p = busList;
+    while (p) {
+        if (p->bus.busId == busId) {
+            return &p->bus;
+        }
+        p = p->next;
+    }
+    return NULL;
+}
+
+/* Display all buses */
+void displayBuses(void) {
+    if (busCount == 0) {
+        printf("No buses available.\n");
+        return;
+    }
+    printf("Available Buses:\n");
+    BusNode *p = busList;
+    while (p) {
+        printf("  ID: %d, Route: %s, Total Seats: %d, Available: %d\n",
+               p->bus.busId, p->bus.route,
+               p->bus.totalSeats, p->bus.availableSeats);
+        p = p->next;
+    }
+}
+
+/* Return number of buses */
+int getBusCount(void) {
+    return busCount;
+}
+
+/* Sum of available seats across all buses */
+int getTotalAvailableSeats(void) {
+    int sum = 0;
+    BusNode *p = busList;
+    while (p) {
+        sum += p->bus.availableSeats;
+        p = p->next;
+    }
+    return sum;
+}
+
+/* Save buses to binary file (data/buses.dat) */
+void saveBuses(void) {
+    FILE *fp = fopen("data/buses.dat", "wb");
+    if (!fp) {
+        /* fopen returns NULL on error */
+        printf("Error: could not save buses data\n");
+        return;
+    }
+    /* Write count and then each bus record */
+    fwrite(&busCount, sizeof(busCount), 1, fp);
+    BusNode *p = busList;
+    while (p) {
+        /* Write fields: ID, length of route string, route chars, seats */
+        fwrite(&p->bus.busId, sizeof(int), 1, fp);
+        int len = strlen(p->bus.route) + 1;
+        fwrite(&len, sizeof(int), 1, fp);
+        fwrite(p->bus.route, sizeof(char), len, fp);
+        fwrite(&p->bus.totalSeats, sizeof(int), 1, fp);
+        fwrite(&p->bus.availableSeats, sizeof(int), 1, fp);
+        p = p->next;
+    }
+    fclose(fp);
+}
+
+/* Load buses from binary file */
+void loadBuses(void) {
+    FILE *fp = fopen("data/buses.dat", "rb");
+    if (!fp) return; /* No file yet */
+    int count;
+    fread(&count, sizeof(int), 1, fp);
+    for (int i = 0; i < count; i++) {
+        int id, len, tot, avail;
+        fread(&id, sizeof(int), 1, fp);
+        fread(&len, sizeof(int), 1, fp);
+        char *route = malloc(len);
+        fread(route, sizeof(char), len, fp);
+        fread(&tot, sizeof(int), 1, fp);
+        fread(&avail, sizeof(int), 1, fp);
+        addBus(id, route, tot);
+        Bus *b = findBusById(id);
+        if (b) b->availableSeats = avail;
+        free(route);
+    }
+    fclose(fp);
+}
+
+/* Free all allocated memory */
+void destroyBusModule(void) {
+    BusNode *p = busList;
+    while (p) {
+        BusNode *n = p->next;
+        free(p->bus.route);
+        free(p);
+        p = n;
+    }
+    busList = NULL;
+    busCount = 0;
+}
+
+===== src/config.c =====
+#include "config.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+static Config configData;
+
+void loadConfig(void) {
+    FILE *fp = fopen("data/config.dat", "rb");
+    if (fp) {
+        fread(&configData, sizeof(Config), 1, fp);
+        fclose(fp);
+    } else {
+        /* Defaults if no file */
+        configData.seatPrice = 750.0;
+        configData.adminPassword = 1234;
+        saveConfig();
+    }
+}
+
+void saveConfig(void) {
+    FILE *fp = fopen("data/config.dat", "wb");
+    if (!fp) {
+        printf("Error: cannot write config\n");
+        return;
+    }
+    fwrite(&configData, sizeof(Config), 1, fp);
+    fclose(fp);
+}
+
+Config* getConfig(void) {
+    return &configData;
+}
+
+===== src/error.c =====
+#include "error.h"
+
+const char* getErrorMessage(ErrorCode code) {
+    switch (code) {
+    case ERR_OK:               return "Success";
+    case ERR_MEMORY:           return "Memory allocation failed";
+    case ERR_FILE:             return "File operation failed";
+    case ERR_BUS_NOT_FOUND:    return "Bus not found";
+    case ERR_BOOKING_NOT_FOUND:return "Booking not found";
+    case ERR_NO_SEATS:         return "Not enough seats";
+    default:                   return "Unknown error";
+    }
+}
+
+===== src/logger.c =====
+#include "logger.h"
+#include <stdio.h>
+#include <time.h>
+#include <string.h>
+
+void writeLog(const char *message) {
+    FILE *fp = fopen("logs/application.log", "a");
+    if (!fp) return;
+    time_t now = time(NULL);
+    char buf[64];
+    /* Format: [YYYY-MM-DD HH:MM:SS] */
+    strftime(buf, sizeof(buf), "[%Y-%m-%d %H:%M:%S]", localtime(&now));
+    fprintf(fp, "%s %s\n", buf, message);
+    fclose(fp);
+}
+
+===== src/menu.c =====
+#include "menu.h"
+#include "bus.h"
+#include "booking.h"
+#include "utility.h"
+#include <stdio.h>
+
+static void cust_displayBuses() { displayBuses(); }
+static void cust_bookTicket() {
+    char name[100];
+    int busId, seats;
+    printf("Passenger Name: ");
+    scanf("%99s", name);
+    clearInputBuffer();
+    printf("Bus ID: ");
+    busId = getIntegerInput();
+    printf("Seat Count: ");
+    seats = getIntegerInput();
+    int id = createBooking(busId, name, seats);
+    if (id != -1) {
+        printf("Booked successfully (ID = %d)\n", id);
+    } else {
+        printf("Booking failed.\n");
+    }
+}
+static void cust_displayBookings() { displayBookings(); }
+static void cust_searchBooking() {
+    printf("Enter Booking ID: ");
+    int id = getIntegerInput();
+    Booking *b = findBookingById(id);
+    if (b) {
+        printf("ID %d: %s, Bus %d, Seats %d\n",
+               b->bookingId, b->passengerName, b->busId, b->seatCount);
+    } else {
+        printf("Booking not found.\n");
+    }
+}
+static void cust_cancelBooking() {
+    printf("Enter Booking ID: ");
+    int id = getIntegerInput();
+    if (cancelBooking(id))
+        printf("Cancelled.\n");
+    else
+        printf("Booking not found.\n");
+}
+
+void customerMenu(void) {
+    MenuHandler options[] = {
+        cust_displayBuses,
+        cust_bookTicket,
+        cust_displayBookings,
+        cust_searchBooking,
+        cust_cancelBooking
+    };
+    int choice;
+    while (1) {
+        printf("\nCustomer Menu:\n");
+        printf("1. Display Buses\n");
+        printf("2. Book Ticket\n");
+        printf("3. Display Bookings\n");
+        printf("4. Search Booking\n");
+        printf("5. Cancel Booking\n");
+        printf("6. Back\n");
+        printf("Enter choice: ");
+        choice = getIntegerInput();
+        if (choice == 6) break;
+        if (choice >= 1 && choice <= 5) {
+            /* Call the function-pointer handler */
+            options[choice - 1]();
+        } else {
+            printf("Invalid choice.\n");
+        }
+    }
+}
+
+===== src/utility.c =====
+#include "utility.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+char* createString(const char *text) {
+    char *ptr = malloc(strlen(text) + 1);
+    if (!ptr) {
+        printf("Error: Memory allocation failed\n");
+        exit(EXIT_FAILURE);
+    }
+    strcpy(ptr, text);
+    return ptr;
+}
+
+void clearInputBuffer(void) {
+    int c;
+    while ((c = getchar()) != '\n' && c != EOF) {}
+}
+
+int getIntegerInput(void) {
+    int value;
+    while (scanf("%d", &value) != 1) {
+        printf("Invalid input. Enter a number: ");
+        clearInputBuffer();
+    }
+    clearInputBuffer();
+    return value;
+}
+
+===== include/admin.h =====
+#ifndef ADMIN_H
+#define ADMIN_H
+
+#include "bus.h"
+#include "booking.h"
+
+typedef enum {
+    CUSTOMER = 1,
+    ADMIN = 2
+} UserRole;
+
+/* Admin functions (definitions in src/admin.c) */
+void adminMenu(void);
+void displayStatistics(void);
+void passengerReport(void);
+void generateDailyReport(void);
+void generateMonthlyReport(void);
+
+#endif
+
+===== include/booking.h =====
+#ifndef BOOKING_H
+#define BOOKING_H
+
+#include "bus.h"    /* to access Bus and seat info */
+
+typedef struct {
+    int bookingId;
+    char *passengerName;
+    int busId;
+    int seatCount;
+    double amountPaid;
+} Booking;
+
+/* Booking module functions */
+void initializeBookingModule(void);
+int createBooking(int busId, const char *name, int seats);
+Booking *findBookingById(int bookingId);
+int cancelBooking(int bookingId);
+void displayBookings(void);
+int getBookingCount(void);
+int getTotalBookedSeats(void);
+double getTotalRevenue(void);
+void saveBookings(void);
+void loadBookings(void);
+void destroyBookingModule(void);
+
+#endif
+
+===== include/bus.h =====
+#ifndef BUS_H
+#define BUS_H
+
+typedef enum {
+    BUS_AVAILABLE,
+    BUS_FULL
+} BusStatus;
+
+/* Bus structure with dynamic route string */
+typedef struct {
+    int busId;
+    char *route;
+    int totalSeats;
+    int availableSeats;
+    BusStatus status;
+} Bus;
+
+/* Bus module functions */
+void initializeBusModule(void);
+int addBus(int busId, const char *route, int totalSeats);
+int removeBus(int busId);
+Bus *findBusById(int busId);
+void displayBuses(void);
+int getBusCount(void);
+int getTotalAvailableSeats(void);
+void saveBuses(void);
+void loadBuses(void);
+void destroyBusModule(void);
+
+#endif
+
+===== include/config.h =====
+#ifndef CONFIG_H
+#define CONFIG_H
+
+typedef struct {
+    double seatPrice;
+    int adminPassword;
+} Config;
+
+/* Configuration load/save */
+void loadConfig(void);
+void saveConfig(void);
+Config* getConfig(void);
+
+#endif
+
+===== include/error.h =====
+#ifndef ERROR_H
+#define ERROR_H
+
+typedef enum {
+    ERR_OK,
+    ERR_MEMORY,
+    ERR_FILE,
+    ERR_BUS_NOT_FOUND,
+    ERR_BOOKING_NOT_FOUND,
+    ERR_NO_SEATS
+} ErrorCode;
+
+/* Return a human-readable string for an error code */
+const char* getErrorMessage(ErrorCode code);
+
+#endif
+
+===== include/logger.h =====
+#ifndef LOGGER_H
+#define LOGGER_H
+
+/* Logs a message with timestamp to logs/application.log */
+void writeLog(const char *message);
+
+#endif
+
+===== include/menu.h =====
+#ifndef MENU_H
+#define MENU_H
+
+typedef void (*MenuHandler)(void);
+
+/* Customer and admin menu entry points */
+void customerMenu(void);
+
+#endif
+
+===== include/utility.h =====
+#ifndef UTILITY_H
+#define UTILITY_H
+
+/* Duplicate a string using malloc */
+char* createString(const char *text);
+
+/* Clear remaining chars in stdin line */
+void clearInputBuffer(void);
+
+/* Read an integer safely, reprompting on bad input */
+int getIntegerInput(void);
+
+#endif
